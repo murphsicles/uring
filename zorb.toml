@@ -1,0 +1,8 @@
+[package]
+name = "@io/uring"
+version = "0.1.0"
+description = "Pure Zeta Linux io_uring — submission/completion queues with full ring lifecycle"
+license = "MIT"
+repository = "https://github.com/murphsicles/uring"
+keywords = ["io_uring", "linux", "async", "syscall"]
+categories = ["os", "io"]

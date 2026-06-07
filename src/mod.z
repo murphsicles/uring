@@ -1,0 +1,214 @@
+// @io/uring — Pure Zeta Linux io_uring
+// Ring management entirely in Zeta via raw pointer operations.
+// Only depends on io_uring_setup, io_uring_enter, mmap_alloc, malloc from runtime.
+
+extern fn io_uring_setup(entries: i64, params: i64) -> i64;
+extern fn io_uring_enter(ring_fd: i64, to_submit: i64, min_complete: i64, flags: i64) -> i64;
+extern fn mmap_alloc(addr: i64, len: i64, prot: i64, flags: i64, fd: i64, offset: i64) -> i64;
+extern fn munmap_free(addr: i64, len: i64);
+extern fn malloc(size: i64) -> i64;
+
+// ─── Opcodes ───
+
+pub const OP_NOP: i64 = 0;
+pub const OP_READV: i64 = 1;
+pub const OP_WRITEV: i64 = 2;
+pub const OP_FSYNC: i64 = 3;
+pub const OP_READ: i64 = 19;
+pub const OP_WRITE: i64 = 20;
+pub const OP_OPENAT: i64 = 17;
+pub const OP_CLOSE: i64 = 15;
+pub const OP_ACCEPT: i64 = 13;
+pub const OP_CONNECT: i64 = 14;
+
+// ─── IORING_OFF_* (kernel ABI mmap offsets) ───
+
+const IORING_OFF_SQ_RING: i64 = 0;
+const IORING_OFF_CQ_RING: i64 = 0x8000000;
+const IORING_OFF_SQES: i64 = 0x10000000;
+
+// ─── io_uring_params struct field offsets (120-byte kernel ABI struct) ───
+
+const P_SQ_ENTRIES: i64 = 0;
+const P_CQ_ENTRIES: i64 = 4;
+const P_FLAGS: i64 = 8;
+const P_FEATURES: i64 = 20;
+const P_SQ_OFF: i64 = 40;
+const P_CQ_OFF: i64 = 80;
+
+const SO_HEAD: i64 = 0;
+const SO_TAIL: i64 = 4;
+const SO_RING_MASK: i64 = 8;
+const SO_RING_ENTRIES: i64 = 12;
+const SO_FLAGS: i64 = 16;
+const SO_DROPPED: i64 = 20;
+const SO_ARRAY: i64 = 24;
+
+const CO_HEAD: i64 = 0;
+const CO_TAIL: i64 = 4;
+const CO_RING_MASK: i64 = 8;
+const CO_RING_ENTRIES: i64 = 12;
+const CO_FLAGS: i64 = 16;
+const CO_OVERFLOW: i64 = 18;
+const CO_CQES: i64 = 20;
+
+// ─── SQE field offsets (64-byte kernel ABI struct) ───
+
+const SQE_OPCODE: i64 = 0;
+const SQE_FLAGS: i64 = 1;
+const SQE_FD: i64 = 4;
+const SQE_OFF: i64 = 8;
+const SQE_ADDR: i64 = 16;
+const SQE_LEN: i64 = 24;
+const SQE_USER_DATA: i64 = 32;
+
+// ─── Memory helpers ───
+
+fn read_u32(base: i64, off: i64) -> i64 {
+    let ptr: i64 = base + off;
+    return *ptr;
+}
+
+fn write_u32(base: i64, off: i64, val: i64) {
+    let ptr: i64 = base + off;
+    *ptr = val;
+}
+
+fn write_u64(base: i64, off: i64, val: i64) {
+    let ptr: i64 = base + off;
+    *ptr = val;
+}
+
+// ─── Ring struct ───
+
+pub struct Ring {
+    fd: i64,
+    sq: i64,
+    cq: i64,
+    sqes: i64,
+    sq_mask: i64,
+    cq_mask: i64,
+    sq_off_tail: i64,
+    sq_off_head: i64,
+    sq_off_array: i64,
+    cq_off_head: i64,
+    cq_off_tail: i64,
+    cq_off_cqes: i64,
+}
+
+pub fn Ring_new(entries: i64, flags: i64) -> Ring {
+    let params: i64 = malloc(120);
+    if params == 0 {
+        return Ring { fd: -1, sq: 0, cq: 0, sqes: 0, sq_mask: 0, cq_mask: 0,
+            sq_off_tail: 0, sq_off_head: 0, sq_off_array: 0,
+            cq_off_head: 0, cq_off_tail: 0, cq_off_cqes: 0 };
+    }
+
+    let p: i64 = params;
+    write_u32(p, P_FLAGS, flags);
+
+    let fd: i64 = io_uring_setup(entries, params);
+    if fd < 0 {
+        munmap_free(params, 120);
+        return Ring { fd: fd, sq: 0, cq: 0, sqes: 0, sq_mask: 0, cq_mask: 0,
+            sq_off_tail: 0, sq_off_head: 0, sq_off_array: 0,
+            cq_off_head: 0, cq_off_tail: 0, cq_off_cqes: 0 };
+    }
+
+    let sq_entries: i64 = read_u32(params, P_SQ_ENTRIES);
+    let cq_entries: i64 = read_u32(params, P_CQ_ENTRIES);
+    let single_mmap: i64 = read_u32(params, P_FEATURES) & 1;
+
+    let sq_off_head: i64 = read_u32(p + P_SQ_OFF, SO_HEAD);
+    let sq_off_tail: i64 = read_u32(p + P_SQ_OFF, SO_TAIL);
+    let sq_off_rmask: i64 = read_u32(p + P_SQ_OFF, SO_RING_MASK);
+    let sq_off_array: i64 = read_u32(p + P_SQ_OFF, SO_ARRAY);
+
+    let cq_off_head: i64 = read_u32(p + P_CQ_OFF, CO_HEAD);
+    let cq_off_tail: i64 = read_u32(p + P_CQ_OFF, CO_TAIL);
+    let cq_off_rmask: i64 = read_u32(p + P_CQ_OFF, CO_RING_MASK);
+    let cq_off_cqes: i64 = read_u32(p + P_CQ_OFF, CO_CQES);
+
+    let sq_size: i64 = sq_off_array + sq_entries * 4;
+    let cq_size: i64 = cq_off_cqes + cq_entries * 16;
+    let sqe_size: i64 = sq_entries * 64;
+
+    let sq: i64 = mmap_alloc(0, sq_size, 3, 1, fd, IORING_OFF_SQ_RING);
+    if sq == -1 {
+        munmap_free(params, 120);
+        return Ring { fd: -1, sq: 0, cq: 0, sqes: 0, sq_mask: 0, cq_mask: 0,
+            sq_off_tail: 0, sq_off_head: 0, sq_off_array: 0,
+            cq_off_head: 0, cq_off_tail: 0, cq_off_cqes: 0 };
+    }
+
+    let cq: i64;
+    if single_mmap == 1 {
+        cq = sq;
+    } else {
+        cq = mmap_alloc(0, cq_size, 3, 1, fd, IORING_OFF_CQ_RING);
+    }
+
+    let sqes: i64 = mmap_alloc(0, sqe_size, 3, 1, fd, IORING_OFF_SQES);
+
+    let sq_mask: i64 = read_u32(sq, sq_off_rmask);
+    let cq_mask: i64 = read_u32(cq, cq_off_rmask);
+
+    munmap_free(params, 120);
+
+    return Ring { fd: fd, sq: sq, cq: cq, sqes: sqes,
+        sq_mask: sq_mask, cq_mask: cq_mask,
+        sq_off_tail: sq_off_tail, sq_off_head: sq_off_head,
+        sq_off_array: sq_off_array,
+        cq_off_head: cq_off_head, cq_off_tail: cq_off_tail,
+        cq_off_cqes: cq_off_cqes };
+}
+
+pub fn Ring_destroy(ring: &Ring) {
+    if ring.fd >= 0 {
+        if ring.cq != ring.sq { munmap_free(ring.cq, 1024); }
+        munmap_free(ring.sq, 1024);
+        munmap_free(ring.sqes, 1024);
+    }
+}
+
+pub fn Ring_submit_nop(ring: &Ring, user_data: i64) -> i64 {
+    let tail: i64 = read_u32(ring.sq, ring.sq_off_tail);
+    let idx: i64 = tail & ring.sq_mask;
+
+    let array_base: i64 = ring.sq + ring.sq_off_array;
+    write_u32(array_base, idx * 4, idx);
+
+    let sqe: i64 = ring.sqes + idx * 64;
+    write_u32(sqe, SQE_OPCODE, OP_NOP);
+    write_u32(sqe, SQE_FD, -1);
+    write_u64(sqe, SQE_USER_DATA, user_data);
+
+    write_u32(ring.sq, ring.sq_off_tail, tail + 1);
+    return io_uring_enter(ring.fd, 1, 0, 0);
+}
+
+pub fn Ring_wait(ring: &Ring, count: i64) -> i64 {
+    return io_uring_enter(ring.fd, 0, count, 1);
+}
+
+pub fn Ring_cq_ready(ring: &Ring) -> i64 {
+    let head: i64 = read_u32(ring.cq, ring.cq_off_head);
+    let tail: i64 = read_u32(ring.cq, ring.cq_off_tail);
+    return tail - head;
+}
+
+pub fn Ring_cq_read(ring: &Ring) -> (i64, i64) {
+    let head: i64 = read_u32(ring.cq, ring.cq_off_head);
+    let tail: i64 = read_u32(ring.cq, ring.cq_off_tail);
+    if head >= tail { return (0, 0); }
+    let cqes: i64 = ring.cq + ring.cq_off_cqes;
+    let idx: i64 = head & ring.cq_mask;
+    let ud: i64 = read_u32(cqes + idx * 16, 0);
+    let res: i64 = read_u32(cqes + idx * 16, 8);
+    write_u32(ring.cq, ring.cq_off_head, head + 1);
+    return (ud, res);
+}
+
+pub fn Ring_valid(ring: &Ring) -> i64 {
+    if ring.fd >= 0 { 1 } else { 0 }
+}
